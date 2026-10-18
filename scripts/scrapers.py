@@ -185,6 +185,11 @@ def get_used_details_for_links(links, max_retries=2, log_callback=print):
                     record.update(parse_used_details(block.get_attribute('outerHTML')))
                 except TimeoutException:
                     log_callback(f"Sin características opcionales informadas: {link}")
+                summaries = driver.find_elements(By.CSS_SELECTOR, 'div.info-features')
+                if summaries:
+                    floor = parse_used_details(summaries[0].get_attribute('outerHTML'))['Floor']
+                    if floor is not None:
+                        record['Floor'] = floor
                 break
             except Exception as exc:
                 log_callback(f"Error en detalles ({attempt + 1}/{max_retries}) {link}: {exc}")

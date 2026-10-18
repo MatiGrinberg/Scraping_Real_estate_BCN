@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
@@ -31,11 +31,21 @@ def notebook_sources():
 
 class OptionalDetailsTests(unittest.TestCase):
     def test_example(self):
-        self.assertEqual(parse_used_details(SAMPLE), dict(zip(OPTIONAL_COLUMNS, [85, 'sur', 1966, 'E', 80, True])))
+        self.assertEqual(parse_used_details(SAMPLE), dict(zip(OPTIONAL_COLUMNS, [85, 'sur', 1966, 'E', 80, True, 3])))
 
     def test_absent_and_emissions_only(self):
         for html in ['', '<li>90 m² construidos</li>', '<li>Emisiones: <span class="icon-energy-c-g">35 kg CO2/m² año</span></li>']:
             self.assertTrue(all(v is None for v in parse_used_details(html).values()))
+
+    def test_floor_summary_and_ground_variants(self):
+        for text, expected in [('4ª planta exterior con ascensor', 4),
+                               ('12º planta', 12), ('3 planta interior', 3),
+                               ('Bajo exterior', 'bajo'), ('Planta baja', 'bajo'),
+                               ('Entrepiso', 'bajo'), ('Entreplanta interior', 'bajo'),
+                               ('Exterior con ascensor', None)]:
+            with self.subTest(text=text):
+                html = f'<div class="info-features"><span>95 m²</span><span>4 hab.</span><span>{text}</span></div>'
+                self.assertEqual(parse_used_details(html)['Floor'], expected)
 
     def test_decimal_and_heating(self):
         d = parse_used_details('<li>85,5 m² útiles</li><li>Calefacción individual: Gas natural</li><li>Consumo: 79,5 kWh/m² año</li>')
@@ -47,6 +57,22 @@ class OptionalDetailsTests(unittest.TestCase):
     def test_consumption_ticket_fallback(self):
         d = parse_used_details('<span class="left-e" data-value-left-cee="80.0"></span>')
         self.assertEqual((d['Energy rating'], d['Energy consumption (kWh/m² year)']), ('E', 80))
+
+    def test_individual_page_reads_summary_floor(self):
+        driver = Mock()
+        location = Mock(text='Barcelona')
+        summary = Mock()
+        summary.get_attribute.return_value = '<div class="info-features"><span>95 m²</span><span>4 hab.</span><span>4ª planta exterior con ascensor</span></div>'
+        details = Mock()
+        details.get_attribute.return_value = SAMPLE
+        driver.find_elements.side_effect = lambda by, selector: [summary] if selector == 'div.info-features' else [location]
+        with patch.object(scrapers, 'initialize_driver', return_value=driver), patch.object(scrapers, 'WebDriverWait') as wait:
+            wait.return_value.until.return_value = details
+            records, count = scrapers.get_used_details_for_links(['example'], log_callback=lambda x: None)
+        self.assertEqual(records[0]['Floor'], 4)
+        self.assertEqual(records[0]['Location'], 'Barcelona')
+        self.assertEqual(count, 1)
+        driver.quit.assert_called_once()
 
     def test_failed_driver_keeps_row(self):
         with patch.object(scrapers, 'initialize_driver', side_effect=RuntimeError('test')), patch.object(scrapers.time, 'sleep'):
@@ -89,7 +115,7 @@ class NotebookFiltersTests(unittest.TestCase):
             'Useful area (m²)': [79,80,81,None], 'Construction year': [1979,1980,1981,None],
             'Energy consumption (kWh/m² year)': [79,80,81,None],
             'Energy rating': ['D','E','F',None], 'Orientation': ['sur','norte','sur, este',None],
-            'No heating': [True,False,None,None]})
+            'Floor': ['bajo', 2, 4, None], 'No heating': [True,False,None,None]})
 
     def filtered(self, d=None, **kwargs):
         kwargs.setdefault("max_price_useful_sqm", None)  # Isolate the other optional filters.
@@ -99,6 +125,14 @@ class NotebookFiltersTests(unittest.TestCase):
         self.assertEqual(self.filtered(), ['a','b','c','d'])
         old = self.data().drop(columns=list(OPTIONAL_COLUMNS))
         self.assertEqual(self.filtered(old, energy_consumption=('<',80), orientation=['sur'], no_heating=False), ['a','b','c','d'])
+
+    def test_min_floor_and_unknown(self):
+        self.assertEqual(self.filtered(min_floor=2), ['b', 'c', 'd'])
+        self.assertEqual(self.filtered(min_floor=3), ['c', 'd'])
+        self.assertEqual(self.filtered(min_floor=0), ['a', 'b', 'c', 'd'])
+        self.assertEqual(self.filtered(self.data().drop(columns='Floor'), min_floor=3), ['a', 'b', 'c', 'd'])
+        with self.assertRaises(ValueError):
+            self.filtered(min_floor=float('nan'))
 
     def test_numeric_boundaries_and_missing(self):
         for field in ['energy_consumption', 'useful_area']:
@@ -136,6 +170,7 @@ class NotebookFiltersTests(unittest.TestCase):
             path = Path(tmp) / 'test_buy_used.csv'
             d.to_csv(path, index=False)
             env = {'pd': pd, 'np': np, 'CSV_FILENAME': str(path), 'base_name': 'test_buy_used', 'display': lambda *a: None}
+            env.update(df_csv=pd.read_csv(path, dtype=str), csv_land_mask=pd.Series(False, index=d.index), is_rent=False, is_buy=True, modo='COMPRA (Buy)')
             with contextlib.redirect_stdout(io.StringIO()):
                 exec(source, env)
             result = env['df']
@@ -156,6 +191,7 @@ class NotebookFiltersTests(unittest.TestCase):
                 path = Path(tmp) / 'test_buy_used.csv'
                 d.to_csv(path, index=False)
                 env = {'pd':pd,'np':np,'CSV_FILENAME':str(path),'base_name':'test_buy_used','display':lambda *a:None}
+                env.update(df_csv=pd.read_csv(path, dtype=str), csv_land_mask=pd.Series(False, index=d.index), is_rent=False, is_buy=True, modo='COMPRA (Buy)')
                 with contextlib.redirect_stdout(io.StringIO()):
                     exec(source, env)
                 self.assertEqual(len(env['df']), 4)

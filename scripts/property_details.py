@@ -4,7 +4,7 @@ import re
 
 OPTIONAL_COLUMNS = (
     'Useful area (m²)', 'Orientation', 'Construction year',
-    'Energy rating', 'Energy consumption (kWh/m² year)', 'No heating',
+    'Energy rating', 'Energy consumption (kWh/m² year)', 'No heating', 'Floor',
 )
 
 
@@ -14,9 +14,16 @@ class _DetailsParser(HTMLParser):
         self.items = []
         self.current = None
         self.consumption_ticket = {}
+        self.feature_depth = 0
+        self.feature_text = []
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if tag == 'div':
+            if self.feature_depth:
+                self.feature_depth += 1
+            elif 'info-features' in attrs.get('class', '').split():
+                self.feature_depth = 1
         if tag == 'li':
             self.current = {'text': [], 'classes': []}
         if self.current is not None:
@@ -25,10 +32,14 @@ class _DetailsParser(HTMLParser):
             self.consumption_ticket = attrs
 
     def handle_data(self, data):
+        if self.feature_depth:
+            self.feature_text.append(data)
         if self.current is not None:
             self.current['text'].append(data)
 
     def handle_endtag(self, tag):
+        if tag == 'div' and self.feature_depth:
+            self.feature_depth -= 1
         if tag == 'li' and self.current is not None:
             self.items.append(self.current)
             self.current = None
@@ -46,13 +57,26 @@ def _number(text):
         return None
 
 
+def parse_floor(text):
+    """Extract a numbered floor, or normalize ground/mezzanine floors to bajo."""
+    match = re.search(r'(?<![\d.,])(-?\d+)\s*[ªº°]?\s*planta\b', text, re.I)
+    if match:
+        return int(match.group(1))
+    if re.search(r'\b(?:bajo|baja|entrepiso|entreplanta)\b', text, re.I):
+        return 'bajo'
+    return None
+
+
 def parse_used_details(html):
     """Return blank (None) for absent or unrecognized optional values."""
     result = dict.fromkeys(OPTIONAL_COLUMNS)
     parser = _DetailsParser()
     parser.feed(html or '')
+    result['Floor'] = parse_floor(' '.join(parser.feature_text))
     for item in parser.items:
         text = re.sub(r'\s+', ' ', ' '.join(item['text'])).strip()
+        if result['Floor'] is None:
+            result['Floor'] = parse_floor(text)
         match = re.search(r'([\d.,]+)\s*m[²2]\s*útiles', text, re.I)
         if match:
             result['Useful area (m²)'] = _number(match.group(1))
