@@ -47,6 +47,13 @@ class OptionalDetailsTests(unittest.TestCase):
                 html = f'<div class="info-features"><span>95 m²</span><span>4 hab.</span><span>{text}</span></div>'
                 self.assertEqual(parse_used_details(html)['Floor'], expected)
 
+    def test_construction_year_from_basic_features(self):
+        html = '<div class="details-property"><div class="details-property-feature-one">\n<h2>Características básicas</h2><div class="details-property_features"><ul>\n<li>115 m² construidos, 106 m² útiles</li><li>3 habitaciones</li>\n<li>Construido en 1992</li><li>No dispone de calefacción</li>\n</ul></div></div></div>'
+        details = parse_used_details(html)
+        self.assertEqual(details['Construction year'], 1992)
+        self.assertEqual(details['Useful area (m²)'], 106)
+        self.assertIsNone(parse_used_details(html.replace('<li>Construido en 1992</li>', ''))['Construction year'])
+
     def test_decimal_and_heating(self):
         d = parse_used_details('<li>85,5 m² útiles</li><li>Calefacción individual: Gas natural</li><li>Consumo: 79,5 kWh/m² año</li>')
         self.assertEqual(d['Useful area (m²)'], 85.5)
@@ -134,6 +141,14 @@ class NotebookFiltersTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.filtered(min_floor=float('nan'))
 
+    def test_default_construction_year_boundary_and_unknown(self):
+        d = self.data()
+        d['Construction year'] = ['1959', '1960', '1992', None]
+        self.assertEqual(self.filtered(d), ['b', 'c', 'd'])
+        self.assertEqual(self.filtered(d, construction_year=None), ['a', 'b', 'c', 'd'])
+        self.assertEqual(self.filtered(d, construction_year=('>=', 1992)), ['c', 'd'])
+        self.assertEqual(self.filtered(d.drop(columns='Construction year')), ['a', 'b', 'c', 'd'])
+
     def test_numeric_boundaries_and_missing(self):
         for field in ['energy_consumption', 'useful_area']:
             self.assertEqual(self.filtered(**{field: ('<',80)}), ['a','d'])
@@ -177,6 +192,11 @@ class NotebookFiltersTests(unittest.TestCase):
             self.assertEqual(len(result), 4)
             self.assertEqual(result.loc[0, 'Price/UsefulSqM'], 2500)
             self.assertEqual(str(result['Price/UsefulSqM'].dtype), 'Int64')
+            self.assertEqual(str(result['Floor'].dtype), 'Int64')
+            self.assertEqual(result['Floor'].iloc[:3].tolist(), [0, 2, 4])
+            self.assertTrue(pd.isna(result['Floor'].iloc[3]))
+            self.assertEqual(env['df_csv']['Floor'].iloc[0], 'bajo')
+            self.assertEqual(self.filtered(result, min_floor=3), ['c', 'd'])
             self.assertTrue(result.loc[1:, 'Price/UsefulSqM'].isna().all())
 
     def test_cleaning_keeps_optional_nulls(self):
