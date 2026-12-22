@@ -2,7 +2,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox
 import threading
 import queue
-from scripts.scrapers import run_scraper
+from scripts.scrapers import run_scraper, SearchMetadataError
 
 class ScraperApp:
     def __init__(self, root):
@@ -91,7 +91,16 @@ class ScraperApp:
         try:
             while True:
                 msg = self.log_queue.get_nowait()
-                if msg == "___FINISHED___":
+                if isinstance(msg, tuple) and msg[0] == 'confirm':
+                    _, prompt, answer, event = msg
+                    try:
+                        answer.append(messagebox.askyesno('Confirmar Scraping', prompt))
+                    finally:
+                        event.set()
+                elif msg == "___CANCELLED___":
+                    self.run_btn.config(state="normal")
+                    messagebox.showinfo("Proceso cancelado", "No se realizó el scraping.")
+                elif msg == "___FINISHED___":
                     self.run_btn.config(state="normal")
                     messagebox.showinfo("Proceso Terminado", "El scraping ha finalizado.")
                 elif msg.startswith("___ERROR___"):
@@ -148,33 +157,26 @@ class ScraperApp:
         try:
             result = run_scraper(op, prop_type, min_p, max_p, min_a, max_a, url, filename, self.log, self.confirm_scrape)
             self.log(result)
-            self.log_queue.put("___FINISHED___")
+            self.log_queue.put("___CANCELLED___" if result.startswith("Operación cancelada") else "___FINISHED___")
         except Exception as e:
-            self.log(f"Error: {str(e)}")
-            self.log_queue.put(f"___ERROR___Ocurrió un error: {str(e)}")
+            detail = str(e) if isinstance(e, SearchMetadataError) else f'[ERROR SCRAPING] {type(e).__name__}: {e}'
+            self.log(detail)
+            self.log_queue.put(f"___ERROR___{detail}")
 
     def confirm_scrape(self, base_url, last_page_num, total_props="Desconocido"):
-        self.root.update_idletasks()
-        
-        comp_str = ""
-        try:
-            if total_props != "Desconocido":
-                tot_int = int(total_props.replace(".", ""))
-                if tot_int > 180:
-                    comp_str = f" (> 180, Idealista limitará a 180)"
-                else:
-                    comp_str = f" (<= 180, todo dentro del límite)"
-        except:
-            pass
-            
-        ans = messagebox.askyesno(
-            "Confirmar Scraping",
-            f"Se han encontrado {last_page_num} páginas para scrapear.\n"
-            f"El sitio reporta {total_props} propiedades{comp_str}.\n\n"
+        prompt = (
+            f"Se han detectado {last_page_num} páginas para scrapear.\n"
+            f"El sitio reporta {total_props} propiedades.\n"
+            "La paginación accesible puede no abarcar todos los anuncios reportados.\n\n"
             f"URL de búsqueda:\n{base_url}\n\n"
-            f"¿Deseas proceder con la extracción de datos?"
+            "¿Deseas proceder con la extracción de datos?"
         )
-        return ans
+        # Tkinter debe mostrar el diálogo en el hilo principal.
+        answer = []
+        event = threading.Event()
+        self.log_queue.put(('confirm', prompt, answer, event))
+        event.wait()
+        return bool(answer and answer[0])
 
     def on_close(self):
         # Matamos todo el proceso de Python y liberamos la terminal al cerrar la GUI

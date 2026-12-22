@@ -88,12 +88,12 @@ class OptionalDetailsTests(unittest.TestCase):
         self.assertEqual(records[0]['Location'], 'Unknown')
         self.assertTrue(all(records[0][c] is None for c in OPTIONAL_COLUMNS))
 
-    def test_routing_only_buy_used(self):
+    def test_routing_buy_used_and_chalet(self):
         for op, kind in [('Buy', 'Used'), ('Rent', 'Used'), ('Buy', 'Chalet'), ('Buy', 'Reform'), ('Buy', 'Land'), ('Buy', 'New')]:
             with patch.object(scrapers, '_scrape_old_runner') as old, patch.object(scrapers, '_scrape_new_runner'):
                 scrapers.run_scraper(op, kind, 100000, 240000, 75, 120, '', 'test', log_callback=lambda x: None)
                 if old.called:
-                    self.assertEqual(old.call_args.kwargs.get('collect_used_details', False), op == 'Buy' and kind == 'Used')
+                    self.assertEqual(old.call_args.kwargs.get('collect_used_details', False), op == 'Buy' and kind in ('Used', 'Chalet'))
 
     def test_csv_fields_aligned_and_null_roundtrip(self):
         def listing(data, url):
@@ -126,6 +126,7 @@ class NotebookFiltersTests(unittest.TestCase):
 
     def filtered(self, d=None, **kwargs):
         kwargs.setdefault("max_price_useful_sqm", None)  # Isolate the other optional filters.
+        kwargs.setdefault("construction_decade", None)
         return self.env['filter_buy_rows'](self.data() if d is None else d, **kwargs).Link.tolist()
 
     def test_defaults_and_old_csv(self):

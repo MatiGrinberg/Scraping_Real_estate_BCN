@@ -8,7 +8,7 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException
 from scripts.utils import initialize_driver, extract_shape_from_url
 
-from scripts.property_details import OPTIONAL_COLUMNS, parse_used_details
+from scripts.property_details import OPTIONAL_COLUMNS, parse_used_details, parse_floor
 
 TIMEOUT = 10
 
@@ -103,6 +103,7 @@ def scrape_list_page_details(data, url, max_retries=3):
 def scrape_new_property_details(link, is_rent=False):
     """Visits a specific new property page and extracts data from the table rows."""
     data = []
+    driver = None
     try:
         driver = initialize_driver()
         driver.get(link)
@@ -114,6 +115,12 @@ def scrape_new_property_details(link, is_rent=False):
         
         for i, row in enumerate(rows, start=1):
             try:
+                # La cuarta celda contiene la planta, después de dormitorios y m².
+                span_elements = row.find_elements(By.CSS_SELECTOR, "span.table__cell")
+                floor = parse_floor(span_elements[3].text) if len(span_elements) > 3 else None
+                # Buy New: descartar solo plantas conocidas inferiores a la segunda.
+                if not is_rent and (floor == 'bajo' or (isinstance(floor, int) and floor < 2)):
+                    continue
                 row_href = row.get_attribute("href")
                 strong_element = row.find_element(By.CSS_SELECTOR, "span strong")
                 
@@ -121,20 +128,20 @@ def scrape_new_property_details(link, is_rent=False):
                 if is_rent:
                     price = price.replace("/Mes", "").replace("/mes", "")
                     
-                span_elements = row.find_elements(By.CSS_SELECTOR, "span.table__cell")
                 if len(span_elements) > 2:
                     dorm = span_elements[1].text.strip().replace("dorm", "")
                     area = span_elements[2].text.strip().replace("m²", "")
                 else:
                     area = "N/A"  
                     dorm= "N/A"
-                data.append({"Location": location, "Link": row_href, "Price (€)": price, "Area (m²)": area, "Hab": dorm})
+                data.append({"Location": location, "Link": row_href, "Price (€)": price, "Area (m²)": area, "Hab": dorm, "Floor": floor})
             except Exception as e:
                 pass
     except Exception as e:
         print(f"Error scraping {link}: {e}")
     finally:
-        driver.quit()
+        if driver is not None:
+            driver.quit()
     return data
 
 def get_location_for_links(links, max_retries=2, log_callback=None):
@@ -162,34 +169,37 @@ def get_location_for_links(links, max_retries=2, log_callback=None):
         locations.append(location)
     return locations, visited_count
 
-def get_used_details_for_links(links, max_retries=2, log_callback=print):
-    """Collect location and optional fields in the same individual-page visit."""
+def get_used_details_for_links(links, max_retries=2, log_callback=print, collect_optional_fields=True):
+    """Check the photo notice and collect details in the same listing visit."""
+    no_photos_selector = 'main.detail-container div.no-pictures'
     records = []
     for idx, link in enumerate(links, start=1):
-        record = {"Location": "Unknown", **dict.fromkeys(OPTIONAL_COLUMNS)}
+        record = {"Location": "Unknown", "No photos": None, **dict.fromkeys(OPTIONAL_COLUMNS)}
         for attempt in range(max_retries):
             driver = None
             try:
                 log_callback(f"[{idx}/{len(links)}] Extrayendo ubicación y características: {link}")
                 driver = initialize_driver()
                 driver.get(link)
-                # Wait for either the location or the detail block, independently.
+                # Check the notice only after reaching a recognizable listing page.
                 WebDriverWait(driver, TIMEOUT).until(lambda d:
-                    d.find_elements(By.CSS_SELECTOR, 'span.main-info__title-minor, div.details-property'))
+                    d.find_elements(By.CSS_SELECTOR, f'span.main-info__title-minor, div.details-property, {no_photos_selector}'))
+                record['No photos'] = bool(driver.find_elements(By.CSS_SELECTOR, no_photos_selector))
                 locations = driver.find_elements(By.CSS_SELECTOR, 'span.main-info__title-minor')
                 if locations:
                     record['Location'] = locations[0].text.strip() or 'Unknown'
-                try:
-                    block = WebDriverWait(driver, TIMEOUT).until(
-                        EC.presence_of_element_located((By.CSS_SELECTOR, 'div.details-property')))
-                    record.update(parse_used_details(block.get_attribute('outerHTML')))
-                except TimeoutException:
-                    log_callback(f"Sin características opcionales informadas: {link}")
-                summaries = driver.find_elements(By.CSS_SELECTOR, 'div.info-features')
-                if summaries:
-                    floor = parse_used_details(summaries[0].get_attribute('outerHTML'))['Floor']
-                    if floor is not None:
-                        record['Floor'] = floor
+                if collect_optional_fields:
+                    try:
+                        block = WebDriverWait(driver, TIMEOUT).until(
+                            EC.presence_of_element_located((By.CSS_SELECTOR, 'div.details-property')))
+                        record.update(parse_used_details(block.get_attribute('outerHTML')))
+                    except TimeoutException:
+                        log_callback(f"Sin características opcionales informadas: {link}")
+                    summaries = driver.find_elements(By.CSS_SELECTOR, 'div.info-features')
+                    if summaries:
+                        floor = parse_used_details(summaries[0].get_attribute('outerHTML'))['Floor']
+                        if floor is not None:
+                            record['Floor'] = floor
                 break
             except Exception as exc:
                 log_callback(f"Error en detalles ({attempt + 1}/{max_retries}) {link}: {exc}")
@@ -238,7 +248,8 @@ def run_scraper(operation, property_type, min_price, max_price, min_area, max_ar
             if shape_param:
                 url_filter += f"?shape={shape_param}"
             full_url = base_url + url_filter
-            return _scrape_old_runner(full_url, output_path, log_callback=log_callback, confirm_callback=confirm_callback)
+            return _scrape_old_runner(full_url, output_path, log_callback=log_callback,
+                                      confirm_callback=confirm_callback, collect_photo_status=(property_type == "Used"))
             
     elif operation == "Buy":
         if property_type == "New":
@@ -271,36 +282,98 @@ def run_scraper(operation, property_type, min_price, max_price, min_area, max_ar
             if shape_param:
                 full_url += f"?shape={shape_param}&ordenado-por=precios-asc"
                 
-            return _scrape_old_runner(full_url, output_path, log_callback=log_callback, confirm_callback=confirm_callback, collect_used_details=(property_type == "Used"))
+            return _scrape_old_runner(full_url, output_path, log_callback=log_callback,
+                                      confirm_callback=confirm_callback,
+                                      collect_used_details=(property_type in ("Used", "Chalet")),
+                                      collect_photo_status=(property_type == "Reform"))
 
-def _get_search_metadata(url):
-    driver = initialize_driver()
-    driver.get(url)
-    last_page_num = 1
-    total_props = "Desconocido"
+SEARCH_TIMEOUT = 60
+
+
+class SearchMetadataError(RuntimeError):
+    """La búsqueda no pudo verificarse; no iniciar una extracción incompleta."""
+
+
+def _get_search_metadata(url, log_callback=print):
+    driver = None
+    stage = 'Abrir Chrome'
     try:
+        log_callback('[INFO] Abriendo Chrome para comprobar la búsqueda.')
+        driver = initialize_driver()
+        driver.set_page_load_timeout(SEARCH_TIMEOUT)
+        stage = 'Cargar la URL'
+        log_callback(f'[INFO] Cargando búsqueda (hasta {SEARCH_TIMEOUT} segundos).')
         try:
-            h1_el = WebDriverWait(driver, 5).until(EC.presence_of_element_located((By.ID, 'h1-container__text')))
-            match = re.search(r'^([\d\.]+)\s+', h1_el.text.strip())
-            if match:
-                total_props = match.group(1)
-        except:
-            pass
-            
-        try:
-            pagination_ul = WebDriverWait(driver, 5).until(EC.presence_of_element_located((By.CSS_SELECTOR, 'div.pagination ul')))
-            li_elements = pagination_ul.find_elements(By.TAG_NAME, 'li')
-            if len(li_elements) >= 2:
-                last_page_num = int(li_elements[-2].text.strip())
-        except:
-            pass
+            driver.get(url)
+        except TimeoutException:
+            log_callback('[AVISO] La navegación agotó el tiempo. Se comprobará si los resultados ya están disponibles.')
+
+        stage = 'Leer cantidad de propiedades'
+        log_callback(f'[INFO] Esperando encabezado de resultados (hasta {SEARCH_TIMEOUT} segundos).')
+
+        def read_count(browser):
+            for element in browser.find_elements(By.CSS_SELECTOR, '#h1-container__text, h1'):
+                match = re.match(r'^([\d.]+)\s+', element.text.strip())
+                if match:
+                    # Tupla para que un resultado explícito de cero sea válido.
+                    return (int(match.group(1).replace('.', '')),)
+            return False
+
+        total, = WebDriverWait(driver, SEARCH_TIMEOUT).until(read_count)
+        if total == 0:
+            raise ValueError('El encabezado informa 0 propiedades. Revisa los filtros y la zona.')
+        log_callback(f'[INFO] El encabezado informa {total} propiedades.')
+        stage = 'Verificar paginación y anuncios'
+        log_callback(f'[INFO] Esperando paginación y anuncios (hasta {SEARCH_TIMEOUT} segundos).')
+
+        def read_pages(browser):
+            articles = browser.find_elements(By.CSS_SELECTOR, 'article.item')
+            pages = []
+            for element in browser.find_elements(By.CSS_SELECTOR, 'div.pagination li'):
+                text = element.text.strip()
+                if text.isdigit():
+                    pages.append(int(text))
+            if articles and pages and max(pages) > 1:
+                return max(pages)
+            # Sin paginación, solo confirmar una página si están todos los anuncios.
+            links = browser.find_elements(By.CSS_SELECTOR,
+                'article.item a[href*="/inmueble/"], article.item a[href*="/obra-nueva/"]')
+            unique_links = {element.get_attribute('href') for element in links}
+            unique_links.discard(None)
+            if articles and len(unique_links) >= total:
+                return 1
+            return False
+
+        last_page_num = WebDriverWait(driver, SEARCH_TIMEOUT).until(read_pages)
+        return last_page_num, str(total)
+    except Exception as exc:
+        def diagnostic(attribute):
+            try:
+                return str(getattr(driver, attribute)) if driver else 'No disponible'
+            except Exception:
+                return 'No disponible'
+        detail = str(exc).strip() or 'No se encontraron los elementos esperados dentro del tiempo de espera.'
+        message = (
+            f'[ERROR BUSQUEDA] Etapa: {stage}\n'
+            f'Tipo: {type(exc).__name__}\nDetalle: {detail}\n'
+            f'URL solicitada: {url}\nURL recibida: {diagnostic("current_url")}\n'
+            f'Título de la página: {diagnostic("title")}\n'
+            'Se detuvo el proceso antes de extraer propiedades. '
+            'Revisa si Chrome mostró una verificación, un error de acceso o una página sin cargar. '
+            'Puedes volver a intentarlo; si se repite, copia este diagnóstico.'
+        )
+        raise SearchMetadataError(message) from exc
     finally:
-        driver.quit()
-    return last_page_num, total_props
+        if driver is not None:
+            try:
+                driver.quit()
+            except Exception as exc:
+                log_callback(f'[AVISO] No se pudo cerrar Chrome: {type(exc).__name__}: {exc}')
+
 
 def _scrape_new_runner(base_url, output_path, is_rent, log_callback, confirm_callback=None):
     log_callback(f"Buscando el número total de páginas en: {base_url}")
-    last_page_num, total_props = _get_search_metadata(base_url)
+    last_page_num, total_props = _get_search_metadata(base_url, log_callback=log_callback)
     log_callback(f"Total de páginas: {last_page_num} | Propiedades: {total_props}")
     
     if confirm_callback:
@@ -341,9 +414,10 @@ def _scrape_new_runner(base_url, output_path, is_rent, log_callback, confirm_cal
     return (f"Terminado. Total recolectado: {len(df)} propiedades. Guardado en {output_path}\n"
             f"[Check Consistencia: Links acumulados al inicio: {total_accumulated} | Links procesados individualmente: {visited_count}]")
 
-def _scrape_old_runner(base_url, output_path, log_callback, confirm_callback=None, collect_used_details=False):
+def _scrape_old_runner(base_url, output_path, log_callback, confirm_callback=None,
+                       collect_used_details=False, collect_photo_status=False):
     log_callback(f"Buscando el número total de páginas en: {base_url}")
-    last_page_num, total_props = _get_search_metadata(base_url)
+    last_page_num, total_props = _get_search_metadata(base_url, log_callback=log_callback)
     log_callback(f"Total de páginas: {last_page_num} | Propiedades: {total_props}")
     
     if confirm_callback:
@@ -370,17 +444,20 @@ def _scrape_old_runner(base_url, output_path, log_callback, confirm_callback=Non
             
     visited_count = 0
     df = pd.DataFrame(data)
+    check_photos = collect_used_details or collect_photo_status
+    detail_columns = ('No photos', *OPTIONAL_COLUMNS) if collect_used_details else ('No photos',)
     if not df.empty and 'Link' in df.columns:
         log_callback("Extrayendo ubicación de los enlaces de las propiedades...")
-        if collect_used_details:
-            records, visited_count = get_used_details_for_links(df['Link'].tolist(), log_callback=log_callback)
-            for column in ('Location', *OPTIONAL_COLUMNS):
-                df[column] = [record[column] for record in records]
+        if check_photos:
+            records, visited_count = get_used_details_for_links(
+                df['Link'].tolist(), log_callback=log_callback, collect_optional_fields=collect_used_details)
+            for column in ('Location', *detail_columns):
+                df[column] = [record.get(column) for record in records]
         else:
             locations, visited_count = get_location_for_links(df['Link'].tolist(), log_callback=log_callback)
             df['Location'] = locations
-    if collect_used_details:
-        for column in OPTIONAL_COLUMNS:
+    if check_photos:
+        for column in detail_columns:
             if column not in df.columns:
                 df[column] = pd.Series(dtype=object)
         
@@ -389,5 +466,12 @@ def _scrape_old_runner(base_url, output_path, log_callback, confirm_callback=Non
     df.to_csv(output_path, index=False)
     
     total_accumulated = len(df)
+    photo_summary = ""
+    if check_photos:
+        sin_fotos = df['No photos']
+        photo_summary = (f"\nEstado de fotos comprobado: {sin_fotos.notna().sum()} de {total_accumulated}"
+                         f" | Anuncios sin fotos guardados: {sin_fotos.eq(True).sum()}"
+                         f" | Sin verificar: {sin_fotos.isna().sum()}")
     return (f"Terminado. Total recolectado: {len(df)} propiedades. Guardado en {output_path}\n"
-            f"[Check Consistencia: Links acumulados al inicio: {total_accumulated} | Links procesados individualmente: {visited_count}]")
+            f"[Check Consistencia: Links acumulados al inicio: {total_accumulated} | Enlaces con visita intentada: {visited_count}]"
+            f"{photo_summary}")
